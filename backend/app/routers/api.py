@@ -14,6 +14,8 @@ class PressureBumpIn(BaseModel):
 
 class KillIn(BaseModel):
     proc_id: int
+    tick_id: int | None = None
+    listen: str | None = None
 
 
 class ThrottleIn(BaseModel):
@@ -60,6 +62,27 @@ class InflightIn(BaseModel):
     target: str = Field(min_length=1, max_length=64)
 
 
+class ListenIn(BaseModel):
+    mode: str
+
+
+class TickOpenIn(BaseModel):
+    listen: str | None = None
+
+
+class TickCloseIn(BaseModel):
+    id: int
+    note: str = "手动收拍"
+
+
+class TwoTickIn(BaseModel):
+    proc_id: int
+    proc2_id: int | None = None
+    freed_mb: int = 512
+    listen: str | None = None
+    second_listen: str | None = None
+
+
 class InflightFinishIn(BaseModel):
     id: int
     success: bool = True
@@ -67,6 +90,10 @@ class InflightFinishIn(BaseModel):
 
 class ReclaimIn(BaseModel):
     freed_mb: int = 512
+    proc_id: int | None = None
+    outcome: str = "成功"
+    tick_id: int | None = None
+    listen: str | None = None
 
 
 @router.get("/压感")
@@ -127,41 +154,12 @@ def kill_list():
 def do_kill(body: KillIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        rules = om.get_rules(conn)
-        th = om.get_throttle(conn, nid)
-        p = om.get_pressure(conn, nid)
-        score = float(p.get("score") or 0)
-        proc = conn.execute(
-            "SELECT * FROM procs WHERE id=? AND node_id=?", (body.proc_id, nid)
-        ).fetchone()
-        if not proc:
-            raise HTTPException(404, "进程不存在")
-        name = proc["name"]
-        result = "成功"
-        if rules.get("frozen") == "是":
-            result = "失败:压规已冻结"
-        elif rules.get("allow_kill") != "是" or rules.get("throttle_only") == "是":
-            result = "失败:仅限流禁处决"
-        elif th.get("mode") == "开启" and rules.get("throttle_only") == "是":
-            result = "失败:限流档禁处决"
-        elif proc["alive"] != "是":
-            result = "失败:已死"
-        elif int(proc["id"]) in om.protected_ids(conn, nid):
-            result = "失败:受护"
-        else:
-            conn.execute(
-                "UPDATE procs SET alive='否' WHERE id=?", (body.proc_id,)
-            )
-            # free some pressure
-            om.bump_pressure(conn, nid, -int(proc["rss_mb"]))
-            score = float(om.get_pressure(conn, nid).get("score") or 0)
-        conn.execute(
-            "INSERT INTO kill_log(node_id, proc_id, proc_name, result, score_seen, at) VALUES (?,?,?,?,?,?)",
-            (nid, body.proc_id, name, result, score, now()),
-        )
-        om.add_event(conn, nid, "处决", f"{result}|{name}")
-        om.refresh_verify(conn, nid)
-        return {"结果": result, "进程": name, "压感分": score}
+        try:
+            r = om.do_kill(conn, nid, body.proc_id, body.tick_id, body.listen)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        r["听法全局"] = om.get_listen(conn)
+        return r
 
 
 @router.get("/限流")
@@ -378,7 +376,9 @@ def verify_get():
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE node_id=? ORDER BY id", (nid,)
         ).fetchall()
-        return {"节点": nid, "投影": [row_dict(r) for r in rows], "压感": om.get_pressure(conn, nid)}
+        return {"节点": nid, "投影": [row_dict(r) for r in rows],
+                "听法": om.get_listen(conn), "同拍": om.list_ticks(conn, nid),
+                "压感": om.get_pressure(conn, nid)}
 
 
 @router.get("/急释")
@@ -395,15 +395,93 @@ def reclaim_list():
 def reclaim_do(body: ReclaimIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        freed = abs(int(body.freed_mb))
-        om.bump_pressure(conn, nid, -freed)
-        conn.execute(
-            "INSERT INTO reclaim_log(node_id, freed_mb, result, at) VALUES (?,?,?,?)",
-            (nid, freed, "成功", now()),
-        )
-        om.add_event(conn, nid, "急释", f"-{freed}MB")
-        om.refresh_verify(conn, nid)
-        return {"结果": "成功", "释放": freed, "压感": om.get_pressure(conn, nid)}
+        try:
+            r = om.do_reclaim(conn, nid, body.proc_id, body.freed_mb, body.outcome,
+                              body.tick_id, body.listen)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        r["听法全局"] = om.get_listen(conn)
+        return r
+
+
+@router.get("/听法")
+def listen_get():
+    with db() as conn:
+        return {"听法": om.get_listen(conn)}
+
+
+@router.post("/听法")
+def listen_set(body: ListenIn):
+    with db() as conn:
+        try:
+            mode = om.set_listen(conn, body.mode)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        nid = om.active_node_id(conn)
+        om.add_event(conn, nid, "改听法", mode)
+        return {"听法": mode}
+
+
+@router.get("/同拍")
+def tick_list():
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        return {"节点": nid, "听法": om.get_listen(conn), "同拍": om.list_ticks(conn, nid)}
+
+
+@router.post("/同拍")
+def tick_open(body: TickOpenIn):
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        listen = body.listen or om.get_listen(conn)
+        if listen not in om.LISTEN_MODES:
+            raise HTTPException(400, "听法只能是听急释或听处决")
+        return {"节点": nid, "同拍": om.open_tick(conn, nid, listen)}
+
+
+@router.post("/同拍/收拍")
+def tick_close(body: TickCloseIn):
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        try:
+            return om.close_tick(conn, nid, body.id, body.note)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+
+
+@router.get("/同拍/{tick_id}")
+def tick_get(tick_id: int):
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        t = om.get_tick(conn, tick_id)
+        if not t or t["node_id"] != nid:
+            raise HTTPException(404, "拍不存在")
+        return {"节点": nid, "听法": om.get_listen(conn), "同拍": t}
+
+
+@router.post("/同拍/两拍")
+def tick_two_ticks(body: TwoTickIn):
+    """连续两拍：第二拍沿用第一拍听法，不得翻听；两拍各自独立结账。"""
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        if not om.get_proc(conn, nid, body.proc_id):
+            raise HTTPException(404, "进程不存在")
+        listen = body.listen or om.get_listen(conn)
+        if body.second_listen and body.second_listen != listen:
+            raise HTTPException(400, "第二拍不得翻听")
+        r1 = om.do_kill(conn, nid, body.proc_id, None, listen)
+        r1["拍"] = "第一拍"
+        if body.proc2_id is not None:
+            other = om.get_proc(conn, nid, body.proc2_id)
+            if not other:
+                raise HTTPException(404, "第二靶进程不存在")
+            r2 = om.do_reclaim(conn, nid, body.proc2_id, body.freed_mb, "成功", None, listen)
+        else:
+            r2 = om.do_reclaim(conn, nid, None, body.freed_mb, "成功", None, listen)
+        r2["拍"] = "第二拍"
+        return {"听": listen, "第一拍": r1, "第二拍": r2,
+                "未翻听": body.second_listen is None or body.second_listen == listen,
+                "听法全局": om.get_listen(conn)}
 
 
 @router.get("/节点")

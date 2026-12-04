@@ -12,6 +12,7 @@ import Trail from "./pages/Trail";
 import Half from "./pages/Half";
 import Verify from "./pages/Verify";
 import Reclaim from "./pages/Reclaim";
+import Tick from "./pages/Tick";
 
 const links = [
   ["/", "压感"],
@@ -25,7 +26,8 @@ const links = [
   ["/trail", "杀迹"],
   ["/half", "半压"],
   ["/verify", "对读"],
-  ["/reclaim", "急释"]
+  ["/reclaim", "急释"],
+  ["/tick", "同拍"]
 ];
 
 export default function App() {
@@ -55,6 +57,7 @@ export default function App() {
           <Route path="/half" element={<Half />} />
           <Route path="/verify" element={<Verify />} />
           <Route path="/reclaim" element={<Reclaim />} />
+          <Route path="/tick" element={<Tick />} />
         </Routes>
       </main>
     </div>
